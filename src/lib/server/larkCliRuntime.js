@@ -92,3 +92,74 @@ export async function runLarkCliJson(args) {
 export async function ensureLarkCliReady() {
   await ensureLarkCliConfigured();
 }
+
+const RECORD_LIST_PAGE_SIZE = 200;
+const RECORD_LIST_MAX_PAGES = 50;
+
+/**
+ * 分页拉取飞书多维表格记录，突破 lark-cli 单次 --limit 最大 200 的限制。
+ */
+export async function listBitableRecords({
+  baseToken,
+  tableId,
+  viewId = "",
+  startOffset = 0,
+  maxRecords = Infinity,
+  pageSize = RECORD_LIST_PAGE_SIZE,
+} = {}) {
+  const safeStartOffset = Math.max(Number(startOffset) || 0, 0);
+  const safePageSize = Math.min(Math.max(Math.floor(Number(pageSize) || RECORD_LIST_PAGE_SIZE), 1), RECORD_LIST_PAGE_SIZE);
+  const targetCount = Number.isFinite(maxRecords) && maxRecords > 0
+    ? Math.floor(maxRecords)
+    : Infinity;
+
+  let fields = [];
+  let fieldIds = [];
+  const rows = [];
+  const recordIds = [];
+  let offset = safeStartOffset;
+
+  for (let page = 0; page < RECORD_LIST_MAX_PAGES; page += 1) {
+    const remaining = Number.isFinite(targetCount) ? targetCount - rows.length : safePageSize;
+    if (remaining <= 0) break;
+    const pageLimit = Math.min(safePageSize, remaining);
+
+    const data = await runLarkCliJson([
+      "base", "+record-list",
+      "--base-token", baseToken,
+      "--table-id", tableId,
+      ...(viewId ? ["--view-id", viewId] : []),
+      "--as", LARK_IDENTITY,
+      "--offset", String(offset),
+      "--limit", String(pageLimit),
+      "--format", "json",
+    ]);
+    if (!data?.ok) {
+      throw new Error(data?.error?.message || "读取飞书表格失败");
+    }
+
+    const payload = data.data || {};
+    if (fields.length === 0 && Array.isArray(payload.fields)) {
+      fields = payload.fields;
+    }
+    if (fieldIds.length === 0 && Array.isArray(payload.field_id_list)) {
+      fieldIds = payload.field_id_list;
+    }
+
+    const pageRows = Array.isArray(payload.data) ? payload.data : [];
+    const pageIds = Array.isArray(payload.record_id_list) ? payload.record_id_list : [];
+    rows.push(...pageRows);
+    recordIds.push(...pageIds);
+    offset += pageRows.length;
+
+    if (!payload.has_more || pageRows.length === 0) break;
+  }
+
+  return {
+    fields,
+    fieldIds,
+    rows,
+    recordIds,
+    startOffset: safeStartOffset,
+  };
+}

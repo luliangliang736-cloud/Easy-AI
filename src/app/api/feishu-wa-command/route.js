@@ -2,7 +2,7 @@ import { randomUUID } from "crypto";
 import { mkdir, unlink, writeFile } from "fs/promises";
 import path from "path";
 import { NextResponse } from "next/server";
-import { LARK_IDENTITY, runLarkCliJson } from "@/lib/server/larkCliRuntime";
+import { LARK_IDENTITY, listBitableRecords, runLarkCliJson } from "@/lib/server/larkCliRuntime";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -180,24 +180,14 @@ async function runWithTempJson(argsBeforeJson, payload, argsAfterJson = []) {
   }
 }
 
-async function listRecords(limit = 200) {
-  // lark-cli 限制：--limit 最大 200；--jq 必须搭配 --format json（默认 markdown 与 --jq 互斥）
-  const safeLimit = Math.min(Math.max(Number(limit) || 200, 1), 200);
-  const data = await runLarkCliJson([
-    "base", "+record-list",
-    "--base-token", BASE_TOKEN,
-    "--table-id", TABLE_ID,
-    "--as", LARK_IDENTITY,
-    "--limit", String(safeLimit),
-    "--format", "json",
-    "--jq", ".",
-  ]);
-  if (!data?.ok) throw new Error(data?.error?.message || "读取飞书表格失败");
-  const payload = data.data || {};
-  const fields = Array.isArray(payload.fields) ? payload.fields : [];
-  const fieldIds = Array.isArray(payload.field_id_list) ? payload.field_id_list : [];
-  const rows = Array.isArray(payload.data) ? payload.data : [];
-  const recordIds = Array.isArray(payload.record_id_list) ? payload.record_id_list : [];
+async function listRecords(limit = Infinity) {
+  // 通过 --offset + has_more 分页拉取，突破 lark-cli 单页 200 条限制
+  const { fields, fieldIds, rows, recordIds } = await listBitableRecords({
+    baseToken: BASE_TOKEN,
+    tableId: TABLE_ID,
+    startOffset: 0,
+    maxRecords: limit,
+  });
   const aiImageFieldIndex = fields.indexOf("AI设计图");
   const aiImageFieldId = aiImageFieldIndex >= 0 ? fieldIds[aiImageFieldIndex] : "";
   return rows.map((row, index) => {
@@ -681,7 +671,7 @@ function selectRecordsByRewriteRequest(records, request) {
 }
 
 async function rewriteVariationFields(request) {
-  const records = await listRecords(500);
+  const records = await listRecords();
   const selected = selectRecordsByRewriteRequest(records, request);
   if (selected.length === 0) throw new Error("没有找到需要重写的 WA 记录");
 
@@ -747,10 +737,11 @@ async function handleCommand(text = "") {
     };
   }
 
-  if (/(查看|列出|展示).*(前|所有|WA|wa|海报|需求|记录)/i.test(source)) {
-    const records = await listRecords(parseLimit(source, 10));
-    const limit = /所有/.test(source) ? records.length : parseLimit(source, 10);
-    const items = records.slice(0, limit);
+  if (/(查看|列出|展示).*(前|所有|全部|全表|WA|wa|海报|需求|记录)/i.test(source)) {
+    const isViewAll = /所有|全部|全表/.test(source);
+    const limit = isViewAll ? Infinity : parseLimit(source, 10);
+    const records = await listRecords(limit);
+    const items = isViewAll ? records : records.slice(0, limit);
     return buildReplyWithImages(
       items.length > 0
         ? `当前显示 ${items.length} 条：\n${items.map((item) => formatRecordSummary(item)).join("\n\n")}`

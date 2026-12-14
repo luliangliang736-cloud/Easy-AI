@@ -7,7 +7,7 @@ import {
 } from "@/lib/oneClickCreationRules";
 import { readGeneratedImage } from "@/lib/server/generatedImageStore";
 import { readCloudAssetImage } from "@/lib/server/cloudAssetStore";
-import { LARK_IDENTITY, runLarkCliJson } from "@/lib/server/larkCliRuntime";
+import { LARK_IDENTITY, listBitableRecords, runLarkCliJson } from "@/lib/server/larkCliRuntime";
 
 export const runtime = "nodejs";
 
@@ -200,45 +200,47 @@ function buildPrompt({ scene, headline, subline, role, outfit, style }, index, p
 
 async function prepareBatch({ limit = 5, start = 0, end = 0, tail = false, poster = "" } = {}) {
   const posterType = poster === "data" ? "data" : "";
-  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 500);
+  const safeLimit = Math.min(Math.max(Number(limit) || 5, 1), 2000);
   const safeStart = Math.max(Number(start) || 0, 0);
   const safeEnd = Math.max(Number(end) || 0, 0);
-  // 使用视图 ID 保证按视图行序返回，直接取对应条数
-  const readLimit = tail ? 200 : (safeEnd > 0 ? safeEnd : safeLimit);
+  // 使用视图 ID 保证按视图行序返回；分页读取突破 lark-cli 单页 200 条限制
   const target = resolveTableTarget();
   const viewId = await resolveViewId(target.tableId);
-  const data = await runLarkCliJson([
-    "base", "+record-list",
-    "--base-token", BASE_TOKEN,
-    "--table-id", target.tableId,
-    ...(viewId ? ["--view-id", viewId] : []),
-    "--as", LARK_IDENTITY,
-    "--limit", String(Math.min(readLimit, 200)),
-    "--format", "json",
-  ]);
-  if (!data?.ok) {
-    throw new Error(data?.error?.message || "读取飞书表格失败");
+
+  let startOffset = 0;
+  let maxRecords = Infinity;
+  if (tail) {
+    // 尾部模式需拉完整张表后再取最后 safeLimit 条
+    startOffset = 0;
+    maxRecords = Infinity;
+  } else if (safeStart > 0) {
+    // 指定区间/单张时直接从对应 offset 起拉，避免重复读取前面的历史行
+    const effectiveEnd = safeEnd >= safeStart ? safeEnd : safeStart;
+    startOffset = safeStart - 1;
+    maxRecords = effectiveEnd - safeStart + 1;
+  } else {
+    startOffset = 0;
+    maxRecords = safeLimit;
   }
 
-  const payload = data.data || {};
-  const fields = Array.isArray(payload.fields) ? payload.fields : [];
-  const records = Array.isArray(payload.data) ? payload.data : [];
-  const recordIds = Array.isArray(payload.record_id_list) ? payload.record_id_list : [];
+  const { fields, rows: records, recordIds } = await listBitableRecords({
+    baseToken: BASE_TOKEN,
+    tableId: target.tableId,
+    viewId,
+    startOffset,
+    maxRecords,
+  });
 
-  const indexedRecords = records.map((record, index) => ({
+  const indexedRecords = records.map((record, i) => ({
     record,
-    recordId: recordIds[index],
-    index,
+    recordId: recordIds[i],
+    index: startOffset + i,
   }));
 
-  // 视图已按任务序号排序，直接切片即可
+  // 视图已按行序返回：tail 模式下取末尾 safeLimit 条，其余模式已按 offset/maxRecords 精确截取
   const selectedRecords = tail
     ? indexedRecords.slice(-safeLimit)
-    : safeStart > 0 && safeEnd > 0
-      ? indexedRecords.slice(safeStart - 1, safeEnd)
-      : safeStart > 0
-        ? indexedRecords.slice(safeStart - 1, safeStart)
-        : indexedRecords.slice(0, safeLimit);
+    : indexedRecords;
 
   const items = [];
   for (const selected of selectedRecords) {
