@@ -17,11 +17,13 @@ function getContentType(filename) {
   return IMAGE_TYPES[path.extname(filename).toLowerCase()] || "";
 }
 
-export async function GET() {
+export async function GET(request) {
+  const pngOnly = new URL(request.url).searchParams.get("format") === "png";
   try {
     const entries = await readdir(WA_LOCKUP_DIR, { withFileTypes: true });
     const imageNames = entries
       .filter((entry) => entry.isFile() && getContentType(entry.name))
+      .filter((entry) => !pngOnly || getContentType(entry.name) === "image/png")
       .map((entry) => entry.name)
       .sort((a, b) => a.localeCompare(b, "zh-Hans-CN", { numeric: true }));
 

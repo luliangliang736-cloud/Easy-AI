@@ -16,11 +16,6 @@ import { useAuthSessionGuard } from "@/lib/useAuthSessionGuard";
 import { claimLocalStateOwner, useCloudLocalStorageSync } from "@/lib/useCloudLocalStorageSync";
 import { getGenerationStageCopy } from "@/lib/generationStages";
 import {
-  buildEzFamilyTriggerPrompt,
-  buildWaDataPosterPrompt,
-  buildWaTemplatePrompt,
-  chooseWaDataPosterIpRole,
-  chooseWaTemplateIpRole,
   detectEzFamilyTrigger,
   detectOneClickEntryMode,
   getLatestGeneratedImages,
@@ -30,10 +25,9 @@ import {
   parseWaTemplateRequest,
   shouldReusePreviousGeneratedImages,
 } from "@/lib/oneClickCreationRules";
-import {
-  buildIpSceneExtensionPrompt,
-  detectIpSceneExtension,
-} from "@/lib/ipSceneExtensionRules";
+import { detectIpSceneExtension } from "@/lib/ipSceneExtensionRules";
+import { prepareOneClickReferences } from "@/lib/oneClickReferences";
+import { detectFeishuWaCommand } from "@/lib/feishuWaIntent";
 import BrandLogo from "@/components/BrandLogo";
 import FloatingEntryWidget from "@/components/FloatingEntryWidget";
 
@@ -49,13 +43,6 @@ const HOME_CLOUD_STATE_KEYS = [
   FLOATING_SESSION_STORAGE_KEY,
   "lovart-chat-fullscreen-session",
 ];
-const EZFAMILY_ASSET_URL = "/api/ezfamily";
-const EZLOGO_ASSET_URL = "/ip-assets/EZlogo/EZlogo.jpg";
-const WA_TEMPLATE_ASSET_URL = "/api/wa-templates";
-const WA_LOCKUP_ASSET_URL = "/api/wa-lockup";
-const WA_SMILE_LOGO_ASSET_URL = "/api/wa-smile-logo";
-const WA_DATA_TEMPLATE_ASSET_URL = "/api/wa-data-templates";
-const WA_DATA_LOCKUP_ASSET_URL = "/api/wa-data-lockup";
 const FLOATING_MAX_STORED_DATA_IMAGE_CHARS = 900_000;
 const GENERATION_STAGE_MIN_MS = 650;
 const GENERATION_SAVING_STAGE_MS = 350;
@@ -198,15 +185,6 @@ async function uploadFeishuWaImage({ recordId, imageUrl, name, tableId, tableNam
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error || "飞书回填失败");
   return data;
-}
-
-function detectFeishuWaCommand(text = "") {
-  const source = String(text || "").replace(/\s+/g, "");
-  if (!source) return false;
-  if (/生成前[0-9一二两三四五六七八九十]+张.*?(WA|wa|海报)/i.test(source)) return false;
-  const hasTableTarget = /(飞书|表格|文档|AI设计图|ai设计图|Boy|Girl|Robot|robot|机器人|真人版|人物|角色|服装|服饰|风格|前[0-9一二两三四五六七八九十]+张|第[0-9一二两三四五六七八九十]+张)/i.test(source);
-  const hasAction = /(修改|改成|改为|设为|设置为|清空|删除|移除|减少|降低|增加|提高|只要|保留|控制在|少一些|少一点|不要太多|统计|查看|多少|创建|新建|建立|复制|添加|加入|重新|重写|改写|重填|重新填充|刷新|变化|换一版|换一批|平衡|均衡)/.test(source);
-  return hasTableTarget && hasAction;
 }
 
 async function runFeishuWaCommand(text) {
@@ -545,79 +523,6 @@ async function parseApiResponse(res) {
   }
 }
 
-async function fetchImageAsDataUrl(url) {
-  const res = await fetch(url);
-  if (!res.ok) return null;
-  const blob = await res.blob();
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(blob);
-  });
-}
-
-const lastEzFamilyReferenceByRole = new Map();
-
-async function fetchEzFamilyReferenceImages(role) {
-  const roleText = String(role || "");
-  const singleImageUrl = `${EZFAMILY_ASSET_URL}?role=${encodeURIComponent(roleText)}`;
-  if (!roleText.includes("真人版")) {
-    try {
-      const res = await fetch(`${singleImageUrl}&all=1`, { cache: "no-store" });
-      const data = await parseApiResponse(res);
-      const items = Array.isArray(data.items) ? data.items.filter((item) => item?.src) : [];
-      if (items.length > 0) {
-        const roleKey = roleText.toLowerCase();
-        if (roleKey === "robot") {
-          const standardItem = items.find((item) => String(item?.name || "").includes("Robot标准形态"));
-          const standardImage = standardItem ? await fetchImageAsDataUrl(standardItem.src) : null;
-          if (standardImage) return [standardImage];
-        }
-        const previousName = lastEzFamilyReferenceByRole.get(roleKey);
-        const candidateItems = items.length > 1
-          ? items.filter((item) => String(item?.name || item?.src || "") !== previousName)
-          : items;
-        const pickPool = candidateItems.length > 0 ? candidateItems : items;
-        const picked = pickPool[Math.floor(Math.random() * pickPool.length)];
-        const image = await fetchImageAsDataUrl(picked.src);
-        if (image) {
-          lastEzFamilyReferenceByRole.set(roleKey, String(picked.name || picked.src || ""));
-          return [image];
-        }
-      }
-    } catch {
-      // Fall back to the original random endpoint if listing fails.
-    }
-
-    const image = await fetchImageAsDataUrl(singleImageUrl);
-    return image ? [image] : [];
-  }
-
-  try {
-    const res = await fetch(`${singleImageUrl}&all=1`, { cache: "no-store" });
-    const data = await parseApiResponse(res);
-    const items = Array.isArray(data.items) ? data.items : [];
-    const orderedItems = [
-      ...items.filter((item) => String(item?.name || "").includes("正视图")),
-      ...items.filter((item) => !String(item?.name || "").includes("正视图")),
-    ];
-    const images = (await Promise.all(
-      orderedItems
-        .slice(0, 1)
-        .map((item) => item?.src)
-        .filter(Boolean)
-        .map((src) => fetchImageAsDataUrl(src))
-    )).filter(Boolean);
-    if (images.length > 0) return images;
-  } catch {
-    // Fallback to a single identity reference.
-  }
-
-  const image = await fetchImageAsDataUrl(singleImageUrl);
-  return image ? [image] : [];
-}
-
 async function runWaQualityCheck(imageUrl) {
   if (!imageUrl) return null;
   try {
@@ -791,16 +696,6 @@ function inferAspectRatioFromPrompt(text) {
   if (compact.includes("主图") || compact.includes("方图") || compact.includes("正方形")) return "1:1";
 
   return "1:1";
-}
-
-function buildEzLogoReferenceInstructions(hasUserReferenceImages = false) {
-  if (hasUserReferenceImages) {
-    return `- 用户上传的参考图排在前面，是主要的风格、版式、构图、主体数量、材质和画面类型参考；请优先贴近第一张用户参考图的表达方式。
-- 后面的 EZlogo 系统参考图只用于说明要替换/生成的品牌符号结构：笑脸弧线、点状元素、整体几何关系和品牌识别必须来自 EZlogo。
-- 不要直接复刻用户参考图里的原 logo、字母或符号；应把用户参考图中的视觉语言自然迁移到 EZlogo 上。`;
-  }
-
-  return "- 第一张参考图是 EZlogo 的品牌标志结构锚点，必须以它的笑脸弧线、点状元素、整体几何关系和品牌识别为主体。";
 }
 
 function detectRefImageMeta(dataUrl) {
@@ -1869,9 +1764,10 @@ export default function HomePage() {
           }
           updateBatchMessage((items) => items.map((current) => (
             current.id === `wa-${item.index}`
-              ? { ...current, status: "retrying", attempts: attempt, error: result?.error || "生成失败，正在重试" }
+              ? { ...current, status: result?.referenceError ? "failed" : "retrying", attempts: attempt, error: result?.error || "生成失败，正在重试" }
               : current
           )));
+          if (result?.referenceError) return;
           await wait(Math.min(1500 + attempt * 500, 8000));
         }
       });
@@ -1890,8 +1786,6 @@ export default function HomePage() {
     const qualityFixPrompt = buildWaQualityFixPrompt(override?.qualityCheck);
 
     // ── WA 模板 / EZfamily / EZlogo 关键词自动触发参考图 ─────────────
-    let autoRefImages = [];
-    let apiPromptText = prompt; // 对 API 使用的 prompt（场景二会被增强）
     const waDataPosterRequest = parseWaDataPosterRequest(prompt);
     const waTemplateRequest = waDataPosterRequest ? null : parseWaTemplateRequest(prompt);
     const ezFamilyRole = detectEzFamilyTrigger(prompt);
@@ -1930,69 +1824,11 @@ export default function HomePage() {
     }
     setFloatingOutputError("");
 
-    let useWaDataPosterMask = false;
-    if (waDataPosterRequest) {
-      try {
-        const templateImage = await fetchImageAsDataUrl(`${WA_DATA_TEMPLATE_ASSET_URL}?random=1`);
-        if (templateImage) autoRefImages.push(templateImage);
-        const role = ezFamilyRole || chooseWaDataPosterIpRole(waDataPosterRequest);
-        const roleReferenceImages = await fetchEzFamilyReferenceImages(role);
-        autoRefImages.push(...roleReferenceImages);
-        const lockupImage = await fetchImageAsDataUrl(WA_DATA_LOCKUP_ASSET_URL);
-        if (lockupImage) autoRefImages.push(lockupImage);
-        // WA数据海报：所有角色都发两次参考图以加强身份一致性
-        autoRefImages.push(...roleReferenceImages);
-        apiPromptText = buildWaDataPosterPrompt(waDataPosterRequest, role);
-        useWaDataPosterMask = true;
-      } catch { /* 静默跳过 */ }
-    } else if (waTemplateRequest) {
-      try {
-        const templateImage = await fetchImageAsDataUrl(`${WA_TEMPLATE_ASSET_URL}?random=1`);
-        if (templateImage) autoRefImages.push(templateImage);
-        const role = ezFamilyRole || chooseWaTemplateIpRole(waTemplateRequest);
-        const roleReferenceImages = await fetchEzFamilyReferenceImages(role);
-        autoRefImages.push(...roleReferenceImages);
-        const lockupImage = await fetchImageAsDataUrl(WA_LOCKUP_ASSET_URL);
-        if (lockupImage) autoRefImages.push(lockupImage);
-        if (String(role || "").toLowerCase() === "robot") {
-          autoRefImages.push(...roleReferenceImages);
-        }
-        if (Math.random() < 0.28) {
-          const smileLogoImage = await fetchImageAsDataUrl(WA_SMILE_LOGO_ASSET_URL);
-          if (smileLogoImage) autoRefImages.push(smileLogoImage);
-        }
-        apiPromptText = buildWaTemplatePrompt(waTemplateRequest, role);
-      } catch { /* 静默跳过 */ }
-    } else if (ipSceneRequest) {
-      try {
-        const sceneImage = await fetchImageAsDataUrl(ipSceneRequest.sceneImageUrl);
-        if (sceneImage) autoRefImages.push(sceneImage);
-        autoRefImages.push(...await fetchEzFamilyReferenceImages(ipSceneRequest.role));
-        for (const logoUrl of ipSceneRequest.logoImageUrls || []) {
-          const logoImage = await fetchImageAsDataUrl(logoUrl);
-          if (logoImage) autoRefImages.push(logoImage);
-        }
-        apiPromptText = buildIpSceneExtensionPrompt(ipSceneRequest);
-      } catch { /* 静默跳过 */ }
-    } else if (ezFamilyRole) {
-      try {
-        autoRefImages.push(...await fetchEzFamilyReferenceImages(ezFamilyRole));
-        apiPromptText = buildEzFamilyTriggerPrompt(prompt, ezFamilyRole, {
-          hasUserReferenceImages: activeRefImages.length > 0,
-        });
-      } catch { /* 静默跳过 */ }
-    } else if (hasEzLogoTrigger) {
-      try {
-        const logoImage = await fetchImageAsDataUrl(EZLOGO_ASSET_URL);
-        if (logoImage) autoRefImages.push(logoImage);
-        apiPromptText = prompt.replace(/\bezlogo\b/gi, "").replace(/\s+/g, " ").trim();
-        apiPromptText = `${apiPromptText || "参考图中的图形标志进行设计。"}
-
-EZlogo trigger instructions:
-${buildEzLogoReferenceInstructions(activeRefImages.length > 0)}
-- “EZlogo”只是系统触发词，不要在画面中生成“EZlogo”文字，也不要把它理解成要生成英文字母“EZ”。`;
-      } catch { /* 静默跳过 */ }
-    }
+    const { autoRefImages, apiText: preparedText, useWaDataPosterMask, referenceError, isCat } = await prepareOneClickReferences({
+      text: prompt, waDataPosterRequest, waTemplateRequest, ipSceneRequest, ezFamilyRole,
+      hasEzLogoTrigger, hasUserReferenceImages: activeRefImages.length > 0,
+    });
+    let apiPromptText = preparedText;
     if (qualityFixPrompt) {
       apiPromptText = `${apiPromptText}\n${qualityFixPrompt}`;
     }
@@ -2020,6 +1856,10 @@ ${buildEzLogoReferenceInstructions(activeRefImages.length > 0)}
     let generationAbortController = null;
 
     try {
+      if (referenceError) {
+        if (collectResult) return { urls: [], error: referenceError, referenceError: true };
+        throw createNonRecoverableError(referenceError);
+      }
       if (!hideGenerationCard) {
         await showFloatingGenerationStage("understanding");
       }
@@ -2094,7 +1934,9 @@ ${buildEzLogoReferenceInstructions(activeRefImages.length > 0)}
           ? (agentParams.image_size === "auto" ? (firstRefMeta?.ratio || "1:1") : agentParams.image_size)
           : quickImageSize;
       const endpoint = hasImages ? "/api/edit" : "/api/generate";
-      const finalPrompt = isAgentMode ? buildAgentPrompt(generationPrompt, submittedImages) : generationPrompt;
+      const finalPrompt = isAgentMode && !waDataPosterRequest && !isCat
+        ? buildAgentPrompt(generationPrompt, submittedImages)
+        : generationPrompt;
       activeClientRequestId = createClientRequestId("floating");
       const payload = hasImages
         ? {

@@ -2,9 +2,9 @@ import { randomUUID } from "crypto";
 import { mkdir, writeFile, unlink } from "fs/promises";
 import path from "path";
 import { NextResponse } from "next/server";
-import {
-  chooseWaTemplateIpRole,
-} from "@/lib/oneClickCreationRules";
+import { chooseWaTemplateIpRole, isWaKeepTemplateStyle } from "@/lib/oneClickCreationRules";
+import { CAT_OUTFIT, normalizeEzFamilyRole, resolveWaOutfit } from "@/lib/ezFamilyRoles";
+import { resolveCatWaFields } from "@/lib/catCreativeRules";
 import { readGeneratedImage } from "@/lib/server/generatedImageStore";
 import { readCloudAssetImage } from "@/lib/server/cloudAssetStore";
 import { LARK_IDENTITY, listBitableRecords, runLarkCliJson } from "@/lib/server/larkCliRuntime";
@@ -119,11 +119,21 @@ async function writeTempBinary(buffer, ext = "png") {
   return { filePath, cliPath: `.easyai-tmp/${filename}` };
 }
 
-function inferWaFields({ headline = "", subline = "", scene = "" } = {}) {
+function inferWaFields({ headline = "", subline = "", scene = "", role = "", outfit = "", style = "" } = {}) {
+  const selected = chooseWaTemplateIpRole({ headline, subline, scene, role });
+  if (selected === "Cat") {
+    const fields = resolveCatWaFields({ headline, subline, outfit, style });
+    if (!outfit && isWaKeepTemplateStyle(style)) fields.outfit = CAT_OUTFIT;
+    return { role: selected, ...fields };
+  }
   const source = `${scene} ${headline} ${subline}`;
   const compact = source.toLowerCase().replace(/\s+/g, "");
-  const role = chooseWaTemplateIpRole({ headline, subline });
+  const theme = inferWaTheme(compact, selected);
+  const finalRole = role ? selected : theme.role;
+  return { role: finalRole, outfit: resolveWaOutfit(finalRole, outfit, theme.outfit), style: style || theme.style };
+}
 
+function inferWaTheme(compact, role) {
   if (/(vip|gold|benefit|exclusive|eksklusif|会员|权益)/i.test(compact)) {
     return {
       role: "Girl",
@@ -177,11 +187,7 @@ function inferWaFields({ headline = "", subline = "", scene = "" } = {}) {
 
   return {
     role,
-    outfit: role === "Robot"
-      ? "仅使用库里的Robot标准形态：标准绿色主体机身、黑色屏幕脸、银白机械臂/脚部；最多只改变姿势/朝向/手势，不改变服饰、颜色、机身或屏幕脸"
-      : role === "Girl"
-        ? "亲和职业装"
-        : "商务服饰",
+    outfit: role === "Girl" ? "亲和职业装" : "商务服饰",
     style,
   };
 }
@@ -250,18 +256,20 @@ async function prepareBatch({ limit = 5, start = 0, end = 0, tail = false, poste
     const subline = getFieldByAliases(record, fields, FIELD_ALIASES.subline);
     if (!recordId || !headline || !subline) continue;
 
-    const inferred = inferWaFields({ headline, subline, scene });
-    const currentRole = getFieldByAliases(record, fields, FIELD_ALIASES.role);
+    const currentRole = normalizeEzFamilyRole(getFieldByAliases(record, fields, FIELD_ALIASES.role));
     const currentOutfit = getFieldByAliases(record, fields, FIELD_ALIASES.outfit);
     const currentStyle = getFieldByAliases(record, fields, FIELD_ALIASES.style);
-    const role = currentRole || inferred.role;
-    const outfit = role === "Robot"
-      ? "仅使用库里的Robot标准形态：标准绿色主体机身、黑色屏幕脸、银白机械臂/脚部；最多只改变姿势/朝向/手势，不改变服饰、颜色、机身或屏幕脸"
-      : currentOutfit || inferred.outfit;
-    const style = currentStyle || inferred.style;
+    const { role, outfit, style } = inferWaFields({
+      headline, subline, scene, role: currentRole, outfit: currentOutfit, style: currentStyle,
+    });
 
-    if (!currentRole || !currentOutfit || !currentStyle) {
-      const jsonFile = await writeTempJson({ 人物: role, 服装: outfit, 风格: style });
+    // 单列补空，避免把已有的人工填写值重新写回飞书。
+    const patch = {};
+    if (!currentRole) patch.人物 = role;
+    if (!currentOutfit) patch.服装 = outfit;
+    if (!currentStyle) patch.风格 = style;
+    if (Object.keys(patch).length) {
+      const jsonFile = await writeTempJson(patch);
       try {
         await runLarkCliJson([
           "base", "+record-upsert",

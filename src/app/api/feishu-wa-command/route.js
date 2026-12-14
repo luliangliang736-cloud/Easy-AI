@@ -3,6 +3,9 @@ import { mkdir, unlink, writeFile } from "fs/promises";
 import path from "path";
 import { NextResponse } from "next/server";
 import { LARK_IDENTITY, listBitableRecords, runLarkCliJson } from "@/lib/server/larkCliRuntime";
+import { EZFAMILY_ROLES, ROBOT_OUTFIT, normalizeEzFamilyRole, prefersCat, resolveWaOutfit } from "@/lib/ezFamilyRoles";
+import { resolveCatWaFields } from "@/lib/catCreativeRules";
+import { catTableIntent } from "@/lib/feishuWaIntent";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -36,8 +39,6 @@ const LLM_API_KEY_HEADER = (process.env.WA_COMMAND_API_KEY_HEADER || process.env
 const LLM_API_STYLE = (process.env.WA_COMMAND_API_STYLE || process.env.OPENAI_API_STYLE || "auto").trim().toLowerCase();
 const WA_COMMAND_MODEL = process.env.WA_COMMAND_MODEL || process.env.OBJECT_PLAN_MODEL || "gpt-4o-mini";
 const WA_COMMAND_LLM_TIMEOUT_MS = Number(process.env.WA_COMMAND_LLM_TIMEOUT_MS || 90 * 1000);
-
-const ROBOT_OUTFIT = "仅使用库里的Robot标准形态：标准绿色主体机身、黑色屏幕脸、银白机械臂/脚部；最多只改变姿势/朝向/手势，不改变服饰、颜色、机身或屏幕脸";
 
 function buildLlmAuthHeaders() {
   if (!LLM_API_KEY) return {};
@@ -98,7 +99,7 @@ function parseLlmJsonArray(text = "") {
   }
 }
 
-const VALID_ROLES = new Set(["Boy", "Girl", "Boy真人版", "Robot"]);
+const VALID_ROLES = new Set([...EZFAMILY_ROLES, "Boy真人版"]);
 
 // 用 LLM 根据每条记录的主副文案主题 + 用户附加要求生成人物/服装/风格
 async function generateVariationRowsWithLLM(records, instruction = "") {
@@ -116,8 +117,8 @@ async function generateVariationRowsWithLLM(records, instruction = "") {
     "硬性规则：",
     "1. 「风格」用一句中文描述海报风格基调：配色 + 氛围 + 关键视觉元素。基调必须严格依据该条记录的主副文案主题推导，禁止引入文案中不存在的主题词（例如文案没提发薪日就绝不能出现“发薪日”，没提学费就不能出现“学费”，没提VIP就不能出现“会员”）。",
     "2. 用户的附加要求优先级最高。如果用户指定了色系数量分布（例如“3个绿色系、3个暖色系、1个浅蓝色系”），输出各色系的数量必须严格一致，并在风格描述开头写明主色系。",
-    "3. 「人物」只能取：Boy、Girl、Boy真人版、Robot。整体男女大致均衡，与该条文案调性匹配；只有文案强调自动化/极速/线上流程时才可用 Robot。",
-    "4. 「服装」从以下选择或在其基础上微调：绿色客服制服、客服制服、亲和职业装、高级商务服装、印尼制服。人物为 Robot 时服装必须原样输出：" + ROBOT_OUTFIT,
+    "3. 人物可选 Boy、Girl、Robot、Cat 四类，Boy真人版是 Boy 的变体。按文案调性分配，整批兼顾四类的多样性。Robot 适合自动化、极速、线上流程。Cat 是拟人真猫，和其他角色同级，适合惊喜、奖励、KTP、返现、轻松互动等，也可用于一般营销和会员权益。用户明确指定人物或数量时优先执行。",
+    "4. Cat 的服装按文案逐条设计，例如猫咪短马甲、小翻领、三角巾、露耳披肩，结合不同的猫咪神态与抬爪动作。避免照搬人类衣裤或重复原图造型。优先执行用户明确的穿搭和表情要求。Robot 服装必须原样输出「" + ROBOT_OUTFIT + "」。其余人物可选绿色客服制服、客服制服、亲和职业装、高级商务服装或印尼制服。",
     "5. 各条之间风格要有明显差异，避免多条输出相同或高度相似的句子；本次输出也要和常规套路有新鲜感。",
     "6. 如果用户要求保持原版/沿用模板/风格不变/只换文案（对全部或某些条目），对应条目的「风格」必须以“保持原版”开头（这是系统的原版锁定触发词，会锁定背景/配色/背板/装饰），后面可以附加用户要求的小改说明（例如“保持原版，姿势更活泼”）；不要自行发挥新的配色或风格方向。此时如果用户同时要求服装/姿势按文案调整，把服装变化写进「服装」字段即可，服装和姿势不受锁定影响。",
     "只输出 JSON 数组，不要输出任何其他文字。每项格式：{\"seq\":\"1\",\"人物\":\"Girl\",\"服装\":\"客服制服\",\"风格\":\"...\"}",
@@ -138,8 +139,8 @@ async function generateVariationRowsWithLLM(records, instruction = "") {
   const bySeq = new Map();
   for (const item of items) {
     const seq = String(item?.seq || "").trim();
-    const role = String(item?.人物 || "").trim();
-    const outfit = role === "Robot" ? ROBOT_OUTFIT : String(item?.服装 || "").trim();
+    const role = normalizeEzFamilyRole(item?.人物);
+    const outfit = resolveWaOutfit(role, item?.服装);
     const style = String(item?.风格 || "").trim();
     if (!seq || !VALID_ROLES.has(role) || !outfit || !style) continue;
     bySeq.set(seq, { 人物: role, 服装: outfit, 风格: style });
@@ -197,7 +198,7 @@ async function listRecords(limit = Infinity) {
     id: recordIds[index],
     seq: /^\d+$/.test(seqRaw) ? seqRaw : String(index + 1),
     priority: pickField(row, fields, ["优先级"]),
-    role: String(pickField(row, fields, ["人物"]) || ""),
+    role: normalizeEzFamilyRole(pickField(row, fields, ["人物"])),
     outfit: String(pickField(row, fields, ["服装"]) || ""),
     style: String(pickField(row, fields, ["风格"]) || ""),
     scene: pickField(row, fields, ["场景类型", "标签"]),
@@ -327,6 +328,7 @@ function parseRowUpdates(text = "") {
       patch[field] = field === "场景类型" ? [match[1].trim()] : match[1].trim();
     }
   }
+  if (patch.人物) patch.人物 = normalizeEzFamilyRole(patch.人物);
   return Object.keys(patch).length > 0 ? { seq, patch } : null;
 }
 
@@ -378,7 +380,9 @@ function parseLimit(text = "", fallback = 10) {
 function parseRewriteVariationRequest(text = "") {
   const source = String(text || "");
   const compact = source.replace(/\s+/g, "");
-  const mentionsVariationFields = /(人物|角色|服装|服饰|风格|Boy|Girl|Robot|robot|机器人|真人版)/i.test(source);
+  const catIntent = catTableIntent(source);
+  if (catIntent && catIntent !== "rewrite") return null;
+  const mentionsVariationFields = catIntent === "rewrite" || /(人物|角色|服装|服饰|风格|Boy|Girl|Robot|机器人|真人版)/i.test(source);
   const asksRewrite = /(重新|重写|改写|重填|重新填充|刷新|变化|换一版|换一批|平衡|均衡|减少|降低|增加|提高|添加|加入|只要|保留|控制在)/.test(source);
   if (!mentionsVariationFields || !asksRewrite) return null;
   if (/(创建|新建|建立).*(表格|表)/.test(source)) return null;
@@ -386,7 +390,11 @@ function parseRewriteVariationRequest(text = "") {
 
   const robotMatch = compact.match(/(?:robot|机器人)(?:只要|保留|减少到|降到|控制在)?([0-9一二两三四五六七八九十]+)(?:个|条|张)?/i);
   const robotTarget = robotMatch ? parseChineseNumber(robotMatch[1]) : null;
+  const catMatch = compact.match(/cat(?:只要|保留|减少到|降到|控制在|增加到)?([0-9一二两三四五六七八九十]+)(?:个|条|张)/i);
   const preferences = {
+    catTarget: catMatch ? parseChineseNumber(catMatch[1]) : undefined,
+    increaseCat: Boolean(catIntent && /(增加|多一点|提高|偏多)/.test(source)),
+    reduceCat: Boolean(catIntent && /(减少|降低|少一点)/.test(source)),
     reduceGreen: /(减少|降低|少一点|少一些|不要太多).*(绿色|绿)/.test(source) || /绿色.*(减少|降低|少一点|少一些|不要太多)/.test(source),
     increaseBoy: /(boy|男生|男性|男)/i.test(source) && /(增加|多一点|多一些|提高|偏多)/.test(source),
     increaseGirl: /(girl|女生|女性|女)/i.test(source) && /(增加|多一点|多一些|提高|偏多)/.test(source),
@@ -421,6 +429,13 @@ function compactText(record) {
 
 function chooseSecondBatchRole(record, index, counts, targets) {
   const source = compactText(record);
+  // 优先给匹配的文案分配 Cat，其余名额穿插在整批中。
+  const catLeft = targets.Cat - counts.Cat;
+  if (catLeft > 0 && (prefersCat(source) || targets.total - index <= catLeft
+    || (index + 1) * targets.Cat >= (counts.Cat + 1) * targets.total)) {
+    counts.Cat += 1;
+    return "Cat";
+  }
   if (/(robot|机器人|自动|极速|5\s*menit|kilat|cepat|online|pindar)/i.test(source) && counts.Robot < targets.Robot) {
     counts.Robot += 1;
     return "Robot";
@@ -531,7 +546,14 @@ function buildSecondBatchRows(records, limit, preferences = {}) {
   const robotTarget = Number.isFinite(preferences.robotTarget) && preferences.robotTarget > 0
     ? Math.min(preferences.robotTarget, selected.length)
     : Math.min(3, Math.max(1, Math.round(selected.length * 0.08)));
-  const humanTotal = Math.max(selected.length - robotTarget, 0);
+  const available = selected.length - robotTarget;
+  const hasCatTheme = selected.some((row) => prefersCat(compactText(row)));
+  const baseCatTarget = Math.max(hasCatTheme ? 1 : 0, Math.round(available / (EZFAMILY_ROLES.length - 1)));
+  const catAdjustment = preferences.increaseCat ? 1 : preferences.reduceCat ? -1 : 0;
+  const catTarget = Number.isFinite(preferences.catTarget)
+    ? Math.min(preferences.catTarget, selected.length)
+    : Math.max(0, Math.min(selected.length, baseCatTarget + catAdjustment));
+  const humanTotal = Math.max(available - catTarget, 0);
   const boyRealTarget = preferences.includeBoyReal || selected.length >= 8
     ? Math.min(preferences.includeBoyReal ? Math.max(1, Math.round(selected.length * 0.12)) : Math.max(1, Math.round(selected.length * 0.08)), humanTotal)
     : 0;
@@ -539,13 +561,14 @@ function buildSecondBatchRows(records, limit, preferences = {}) {
   const girlRatio = preferences.increaseBoy ? 0.42 : preferences.increaseGirl ? 0.68 : 0.58;
   const girlTarget = Math.ceil(regularHumanTotal * girlRatio);
   const boyTarget = Math.max(regularHumanTotal - girlTarget, 0);
-  const counts = { Boy: 0, Boy真人版: 0, Girl: 0, Robot: 0 };
-  const targets = { Boy: boyTarget, Boy真人版: boyRealTarget, Girl: girlTarget, Robot: robotTarget, total: selected.length };
+  const counts = { Boy: 0, Boy真人版: 0, Girl: 0, Robot: 0, Cat: 0 };
+  const targets = { Boy: boyTarget, Boy真人版: boyRealTarget, Girl: girlTarget, Robot: robotTarget, Cat: catTarget, total: selected.length };
 
   return selected.map((record, index) => {
     const role = chooseSecondBatchRole(record, index, counts, targets);
-    const outfit = chooseSecondBatchOutfit(record, role);
-    const style = chooseSecondBatchStyle(record, index);
+    const { outfit, style } = role === "Cat"
+      ? resolveCatWaFields({ headline: record.headline, subline: record.subline })
+      : { outfit: chooseSecondBatchOutfit(record, role), style: chooseSecondBatchStyle(record, index) };
     return {
       "任务序号": String(index + 1),
       "优先级": formatSelectValue(record.priority),
@@ -559,7 +582,7 @@ function buildSecondBatchRows(records, limit, preferences = {}) {
       风格: style,
       需求备注: [
         record.note,
-        `自动重平衡：减少绿色重复，人物比例 Boy ${targets.Boy}/Boy真人版 ${targets.Boy真人版}/Girl ${targets.Girl}/Robot ${targets.Robot}`,
+        `自动重平衡：减少绿色重复，人物目标 Boy ${targets.Boy}/Boy真人版 ${targets.Boy真人版}/Girl ${targets.Girl}/Robot ${targets.Robot}/Cat ${targets.Cat}`,
       ].filter(Boolean).join("；"),
     };
   });
@@ -584,11 +607,13 @@ function parseCreatePatch(text = "") {
     const match = source.match(pattern);
     if (match?.[1]) patch[field] = field === "场景类型" ? [match[1].trim()] : match[1].trim();
   }
+  if (patch.人物) patch.人物 = normalizeEzFamilyRole(patch.人物);
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
-function chooseNonRobotRole(index) {
-  return index % 2 === 0
+function chooseNonRobotRole(index, record) {
+  if (index % 3 === 2) return { 人物: "Cat", 服装: resolveCatWaFields(record).outfit };
+  return index % 3 === 0
     ? { 人物: "Boy", 服装: "亲和职业装" }
     : { 人物: "Girl", 服装: "客服制服" };
 }
@@ -641,7 +666,7 @@ async function reduceRobots(target = 4) {
   let index = 0;
   for (const record of robots) {
     if (keep.has(record.id)) continue;
-    const patch = chooseNonRobotRole(index);
+    const patch = chooseNonRobotRole(index, record);
     index += 1;
     await updateRecord(record.id, patch);
     changed.push({ seq: record.seq, headline: record.headline, ...patch });
@@ -716,6 +741,17 @@ async function handleCommand(text = "") {
   const source = String(text || "").trim();
   if (!source) throw new Error("指令为空");
 
+  const catIntent = catTableIntent(source);
+  if (catIntent === "design") return { reply: "如需修改飞书中的 Cat，请指定记录和要修改的字段。" };
+  if (catIntent === "filter" || catIntent === "count") {
+    const records = await listRecords();
+    const cats = records.filter((item) => item.role === "Cat");
+    const total = `Cat 共 ${cats.length} 条`;
+    if (catIntent === "count") return { reply: `${total}。` };
+    const limit = /前\s*[0-9一二两三四五六七八九十]+/.test(source) ? parseLimit(source) : cats.length;
+    const matches = cats.slice(0, limit);
+    return buildReplyWithImages([total, ...matches.map(formatRecordSummary)].join("\n\n"), matches);
+  }
   const rewriteRequest = parseRewriteVariationRequest(source);
   if (rewriteRequest) {
     rewriteRequest.instruction = source;

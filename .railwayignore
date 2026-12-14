@@ -24,10 +24,12 @@ railway-v4.44.0-x86_64-pc-windows-msvc
 *.mov
 *.psd
 *.bak
-public/ip-assets/EZfamily
+public/ip-assets/EZfamily/*
+!public/ip-assets/EZfamily/Cat
 # public/images 里首页大图走 OSS（HOME_ASSET_BASE_URL），默认不打进部署包；
 # 但以下是代码里本地路径直引的资源，必须随包上传，否则线上 404（logo 就吃过这个亏）
 public/images/*
+!public/images/ip-scenes
 !public/images/materials
 !public/images/showcase-gallery
 !public/images/business-gallery

@@ -20,12 +20,14 @@ function getContentType(filename) {
 
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
+  const pngOnly = searchParams.get("format") === "png";
   const variant = String(searchParams.get("variant") || "").toLowerCase();
 
   try {
     const entries = await readdir(WA_DATA_LOCKUP_DIR, { withFileTypes: true });
     let imageNames = entries
       .filter((entry) => entry.isFile() && getContentType(entry.name))
+      .filter((entry) => !pngOnly || getContentType(entry.name) === "image/png")
       .map((entry) => entry.name)
       .sort((a, b) => a.localeCompare(b, "zh-Hans-CN", { numeric: true }));
 

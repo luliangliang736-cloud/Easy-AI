@@ -1,15 +1,21 @@
-﻿export function detectEzFamilyTrigger(promptText) {
-  const text = String(promptText || "");
-  const match = text.match(/(^|[^a-z0-9])(boy|girl|robot)(?=$|[^a-z0-9])/i);
-  if (!match) return null;
-  const role = match[2].toLowerCase();
-  if (role === "boy" && text.includes("真人版")) return "Boy真人版";
-  return role.charAt(0).toUpperCase() + role.slice(1);
-}
+﻿import { CAT_IDENTITY, CAT_OUTFIT, detectEzFamilyTrigger, normalizeEzFamilyRole, prefersCat } from "./ezFamilyRoles.js";
+import { buildCatVariation, catWaDesign } from "./catCreativeRules.js";
+
+export { detectEzFamilyTrigger };
 
 export function buildEzFamilyTriggerPrompt(promptText, role, { hasUserReferenceImages = false } = {}) {
   const originalPrompt = String(promptText || "").trim();
-  const roleName = String(role || "").trim() || "Boy";
+  const roleName = normalizeEzFamilyRole(role) || "Boy";
+  if (roleName === "Cat") {
+    const target = hasUserReferenceImages
+      ? "第一张为用户目标图，保持其版式、画面比例、构图和无关区域，只按要求替换或编辑主体。后面的图库猫咪供造型参考。"
+      : "画面以一只 EasyFamily Cat 为主角，参考图提供猫咪风格，允许重新构思穿搭、表情、姿态和构图。";
+    return `${originalPrompt}
+
+- Cat 是角色选择词，不在画面里额外写出该词。${target}
+- ${CAT_IDENTITY}
+- ${buildCatVariation({ text: originalPrompt })}`;
+  }
   const baseRole = roleName.replace("真人版", "") || roleName;
   const isRobot = baseRole.toLowerCase() === "robot";
   const identityName = `EasyFamily ${roleName}`;
@@ -42,10 +48,15 @@ function cleanLabeledValue(value = "") {
     .trim();
 }
 
+function labelPattern(label) {
+  // 英文标签必须从词首开始，尤其不能把「VIP:」的后两个字母识别成 IP 标签。
+  return (/^[a-z]/i.test(label) ? "(?<![a-z0-9])" : "") + escapeRegExp(label);
+}
+
 function pickLabeledLine(text, labels = [], stopLabels = []) {
-  const stopPattern = stopLabels.map(escapeRegExp).join("|");
+  const stopPattern = stopLabels.map(labelPattern).join("|");
   for (const label of labels) {
-    const safeLabel = escapeRegExp(label);
+    const safeLabel = labelPattern(label);
     const quotedPattern = new RegExp(`${safeLabel}\\s*[:：]?\\s*["“']([^"“”'\\n\\r]+)["”']`, "i");
     const quotedMatch = text.match(quotedPattern);
     if (quotedMatch?.[1]) return cleanLabeledValue(quotedMatch[1]);
@@ -60,9 +71,12 @@ function pickLabeledLine(text, labels = [], stopLabels = []) {
 }
 
 // 批量提示词里所有可能出现的字段标签；作为截止标签防止字段值吞掉后续行
-const WA_FIELD_STOP_LABELS = ["人物", "服饰", "服装", "穿搭", "风格", "画面风格", "视觉风格", "设计风格", "场景类型", "需求备注", "outfit", "clothing", "style"];
+const WA_ROLE_LABELS = ["人物", "角色", "IP", "character", "role"];
+const EXPRESSION_LABELS = ["表情", "神态", "expression"];
+const POSE_LABELS = ["动作", "姿势", "pose"];
+const WA_FIELD_STOP_LABELS = [...WA_ROLE_LABELS, ...EXPRESSION_LABELS, ...POSE_LABELS, "服饰", "服装", "穿搭", "风格", "画面风格", "视觉风格", "设计风格", "场景类型", "需求备注", "outfit", "clothing", "style"];
 
-function detectWaOutfitStyle(text = "") {
+function detectWaOutfitStyle(text = "", implicitText = text) {
   const explicit = pickLabeledLine(
     text,
     ["服饰", "服装", "穿搭", "人物服饰", "人物服装", "outfit", "clothing"],
@@ -70,7 +84,7 @@ function detectWaOutfitStyle(text = "") {
   );
   if (explicit) return explicit;
 
-  const compact = String(text || "").toLowerCase().replace(/\s+/g, "");
+  const compact = implicitText.toLowerCase().replace(/\s+/g, "");
   if (/(印尼医生制服|印度尼西亚医生制服|印尼医生|印度尼西亚医生|doctoruniform|doctorcoat|medicaluniform|医生制服|医生服|白大褂|护士服|nurseuniform)/i.test(compact)) {
     return "印尼医生制服人物：wear an Indonesian doctor-style uniform, clean white doctor coat or medical tunic, neat collar, professional healthcare staff styling, subtle Indonesian local styling if suitable; the outfit must be clearly visible on the character, but do not add hospital scenes, red cross symbols, pills, syringes, ECG lines, ambulance, or medical background icons";
   }
@@ -425,13 +439,15 @@ const WA_VISUAL_STYLE_RULES = [
   },
 ];
 
-function detectWaVisualStyle(text = "") {
+function detectWaVisualStyle(text = "", catPrefix) {
   const explicit = pickLabeledLine(
     text,
     ["风格", "画面风格", "视觉风格", "设计风格", "style"],
     ["主标题", "标题", "副标题", "副文案", "人物服饰", "人物服装", "headline", "subline", "subtitle", ...WA_FIELD_STOP_LABELS.filter((label) => !/风格|style/i.test(label))]
   );
   if (explicit) {
+    // Cat 的完整风格可能还包含指定色系、居中或锁版要求，不能只留下命中的风格关键词。
+    if (catPrefix !== undefined) return explicit;
     const explicitCompact = explicit.toLowerCase().replace(/\s+/g, "");
     for (const rule of WA_VISUAL_STYLE_RULES) {
       if (rule.pattern.test(explicitCompact)) return rule.prompt;
@@ -439,7 +455,7 @@ function detectWaVisualStyle(text = "") {
     return explicit;
   }
 
-  const compact = String(text || "").toLowerCase().replace(/\s+/g, "");
+  const compact = (catPrefix ?? text).toLowerCase().replace(/\s+/g, "");
   for (const rule of WA_VISUAL_STYLE_RULES) {
     if (rule.pattern.test(compact)) return rule.prompt;
   }
@@ -449,11 +465,12 @@ function detectWaVisualStyle(text = "") {
 function detectWaRequestedRole(text = "") {
   const explicit = pickLabeledLine(
     text,
-    ["人物", "角色", "IP", "ip", "character", "role"],
-    ["主标题", "标题", "副标题", "副文案", "服饰", "服装", "穿搭", "风格", "画面风格", "视觉风格", "headline", "subline", "subtitle", "outfit", "clothing", "style"]
+    WA_ROLE_LABELS,
+    ["主标题", "标题", "副标题", "副文案", "headline", "subline", "subtitle", ...WA_FIELD_STOP_LABELS]
   );
   const compact = String(explicit || "").toLowerCase().replace(/\s+/g, "");
   if (!compact) return "";
+  if (detectEzFamilyTrigger(explicit) === "Cat") return "Cat";
   if (/(robot|机器人)/i.test(compact)) return "Robot";
   if (/(boy|男孩|男生|男)/i.test(compact)) return explicit.includes("真人版") ? "Boy真人版" : "Boy";
   if (/(girl|女孩|女生|女)/i.test(compact)) return "Girl";
@@ -471,35 +488,39 @@ export function parseWaTemplateRequest(promptText) {
   const subline = pickLabeledLine(text, sublineLabels, [...headlineLabels, ...WA_FIELD_STOP_LABELS]);
   if (!headline || !subline) return null;
 
+  const stops = [...headlineLabels, ...sublineLabels, ...WA_FIELD_STOP_LABELS];
+  const expression = pickLabeledLine(text, EXPRESSION_LABELS, stops);
+  const pose = pickLabeledLine(text, POSE_LABELS, stops);
+  const prefix = text.split(/(?:主标题|副标题|副文案|headline|subline|subtitle)\s*[:：]/i)[0];
+  const role = detectWaRequestedRole(text);
+  const isCat = (role || detectEzFamilyTrigger(prefix) || chooseWaTemplateIpRole({ headline, subline })) === "Cat";
+  // 单独输入的前置指令仍可用。文案、场景标签和另一列的关键词不能被当作手填的服装或风格。
+  const catPrefix = isCat ? prefix.split(/\r?\n/)
+    .filter((line) => !/^\s*(?:场景类型|服装|服饰|穿搭|风格|视觉风格|画面风格|设计风格|outfit|clothing|style)\s*[:：]/i.test(line))
+    .join("\n") : undefined;
+  const catDirection = (catPrefix ?? prefix).split(/\r?\n/)
+    .filter((line) => detectEzFamilyTrigger(line) === "Cat" && /穿|戴|换装|表情|笑|眼|耳|爪|毛色|花纹|动作|姿势|造型/.test(line))
+    .join(" ");
   return {
     headline,
     subline,
-    role: detectWaRequestedRole(text),
-    outfitStyle: detectWaOutfitStyle(text),
-    visualStyle: detectWaVisualStyle(text),
+    role,
+    ...(expression ? { expression } : {}),
+    ...(pose ? { pose } : {}),
+    ...(catDirection ? { catDirection } : {}),
+    outfitStyle: detectWaOutfitStyle(text, catPrefix),
+    visualStyle: detectWaVisualStyle(text, catPrefix),
   };
 }
 
 export function parseWaDataPosterRequest(promptText) {
   const text = String(promptText || "").trim();
   if (!text) return null;
-  if (!/(WA数据图|WA数据海报|WA\+数据|wa数据图|wa数据海报|wa\+data|wa data poster)/i.test(text)) {
+  if (!/(WA\s*数据(?:图|海报|版)|WA\+数据|wa\+data|wa data poster)/i.test(text)) {
     return null;
   }
 
-  const headlineLabels = ["主标题", "标题", "headline"];
-  const sublineLabels = ["副标题", "副文案", "subline", "subtitle"];
-  const headline = pickLabeledLine(text, headlineLabels, [...sublineLabels, ...WA_FIELD_STOP_LABELS]);
-  const subline = pickLabeledLine(text, sublineLabels, [...headlineLabels, ...WA_FIELD_STOP_LABELS]);
-  if (!headline || !subline) return null;
-
-  return {
-    headline,
-    subline,
-    role: detectWaRequestedRole(text),
-    outfitStyle: detectWaOutfitStyle(text),
-    visualStyle: detectWaVisualStyle(text),
-  };
+  return parseWaTemplateRequest(text);
 }
 
 export function parseBatchWaTemplatePrompts(inputText) {
@@ -534,16 +555,17 @@ export function parseBatchWaTemplatePrompts(inputText) {
   return items.length > 1 ? items : [];
 }
 
-export function chooseWaTemplateIpRole({ headline = "", subline = "", role = "" } = {}) {
-  if (role) return role;
+export function chooseWaTemplateIpRole({ headline = "", subline = "", scene = "", role = "" } = {}) {
+  if (role) return normalizeEzFamilyRole(role);
   const compact = `${headline} ${subline}`.toLowerCase().replace(/\s+/g, "");
   // Robot 仅在明确点名或极强“全自动秒放款”语境下使用；不要因常见词 limit/cair 误判成 Robot
   if (/(robot|机器人)/i.test(compact)) return "Robot";
+  if (prefersCat(`${scene} ${headline} ${subline}`)) return "Cat";
   if (/(全自动|秒到账|5menit|5\s*menit|otomatis)/i.test(compact)) return "Robot";
   if (/(hemat|bebas|cicilan|promo|diskon|extra|ekstra|优惠|省钱|促销|bunga|利率)/i.test(compact)) return "Boy";
   if (/(upgrade|prioritas|vip|gold|selamat|恭喜|升级|会员)/i.test(compact)) return "Girl";
-  // 默认在 Girl / Boy 间轮换，避免批量任务大量落成 Robot
-  const roles = ["Girl", "Boy"];
+  // Robot 保留自动化场景限制，普通文案按稳定散列轮换，同一文案两版保持一致。
+  const roles = ["Girl", "Boy", "Cat"];
   let hash = 0;
   for (let i = 0; i < compact.length; i += 1) hash = (hash + compact.charCodeAt(i) * (i + 1)) % 997;
   return roles[hash % roles.length];
@@ -677,7 +699,18 @@ function buildWaSdDeEmphasisInstruction(headline = "", subline = "") {
 - 限定词必须保留且拼写原样（例如 s.d. 保持小写且两个句点都要有），保持清晰可读；禁止删除、改写、放大它，或把它做成与金额同等的视觉强度。`;
 }
 
-export function buildWaTemplatePrompt({ headline = "", subline = "", outfitStyle = "", visualStyle = "" } = {}, role = "Girl") {
+function buildWaCatDirection(options) {
+  return `- 第一张模板只决定版式、品牌区和主角占位。第二张猫咪图为 Cat 的造型灵感，只画一只猫，不复制两只猫或原海报中的文案、数字和卡面文字。
+- 用主副文案共同判断猫咪的情绪、动作和视觉重点。分别遵守明确指定的服装与风格，不从参考图引入文案以外的活动、权益、金额或账户状态。
+- ${buildCatVariation(options)}
+- 猫爪自然接触道具。穿搭、动作或风格里明确点名的道具优先，已有指定道具时忽略下文自动推荐的道具。全图只保留一个核心道具，忽略参考图中无关的配饰、标志和节日装饰，不额外写出 Cat。`;
+}
+
+export function buildWaTemplatePrompt({
+  headline = "", subline = "", outfitStyle = "", visualStyle: requestedStyle = "", expression = "", pose = "", catDirection = "",
+} = {}, role = "Girl") {
+  const design = role === "Cat" ? catWaDesign({ headline, subline }) : null;
+  const visualStyle = requestedStyle || design?.style || "";
   const headlineCopy = normalizeWaEmphasisText(headline);
   const sublineCopy = normalizeWaEmphasisText(subline);
   const displayHeadline = headlineCopy.text || String(headline || "").trim();
@@ -691,17 +724,23 @@ export function buildWaTemplatePrompt({ headline = "", subline = "", outfitStyle
   const isRealisticRole = String(role || "").includes("真人版");
   const baseRole = String(role || "").replace("真人版", "") || role;
   const isRobotRole = String(baseRole || "").toLowerCase() === "robot";
+  const isCatRole = baseRole === "Cat";
   const keepTemplateStyle = isWaKeepTemplateStyle(visualStyle);
   const prop = keepTemplateStyle
     ? "沿用第一张参考图中已有的道具，不新增、不替换道具"
-    : chooseWaTemplateProp({ headline: displayHeadline, subline: displaySubline });
+    : design?.prop || chooseWaTemplateProp({ headline: displayHeadline, subline: displaySubline });
   const backgroundStyle = keepTemplateStyle
     ? "完全沿用第一张参考图的原背景配色、纹理、装饰与光影，不做任何新的风格变化"
     : chooseWaTemplateBackgroundStyle(visualStyle);
-  const characterVariation = keepTemplateStyle && !outfitStyle
+  const characterVariation = isCatRole
+    ? buildWaCatDirection({
+      design, text: `${outfitStyle} ${catDirection}`,
+      outfit: outfitStyle, expression, pose, direction: catDirection, keepOriginal: keepTemplateStyle,
+    })
+    : keepTemplateStyle && !outfitStyle
     ? "沿用第一张参考图人物的站位、姿势、朝向和服装，最多允许极轻微的表情/手势微调"
     : chooseWaTemplateCharacterVariation(outfitStyle);
-  const characterRenderStyle = isRealisticRole
+  const characterRenderStyle = isCatRole ? CAT_IDENTITY : isRealisticRole
     ? `真人版商业视觉质感：参考图是 EasyFamily ${baseRole} 的真人版身份素材，必须保留 ${baseRole} 的核心脸型、发型轮廓、五官比例、眼镜、年轻亲和气质和品牌角色识别度；整体呈现为真实人物摄影/半写实商业广告质感，不要退回 3D 卡通、公仔、玩偶，也不要变成陌生真人模特`
     : isRobotRole
       ? "强身份复制 EasyFamily Robot 标准形态：Robot 只能使用库里的 Robot标准形态作为唯一外形来源，必须保持原始头身轮廓、屏幕脸比例、机身形状、标准绿色主体机身、黑色屏幕脸、银白机械臂/脚部和原始机械臂结构；最多只允许改变姿势、朝向、手势和与道具的关系，不允许更换服饰、增加配饰、改变颜色、改变脸部表情结构或重新设计身体"
@@ -731,7 +770,7 @@ export function buildWaTemplatePrompt({ headline = "", subline = "", outfitStyle
   const styleSections = keepTemplateStyle
     ? `视觉风格要求（原版锁定模式）：
 - 用户要求沿用第一张参考模板的原版风格：${visualStyle}。
-- ${outfitStyle
+- ${(isCatRole ? (outfitStyle && outfitStyle !== CAT_OUTFIT) || expression || pose : outfitStyle)
       ? "本次锁定的是画面风格层：整体配色、背景、纹理、装饰元素、光影氛围、右侧背板、字体节奏和画面气质必须与第一张参考图保持一致，不做风格重设计；人物的服装和姿势按下方「右侧元素要求」中指定的服饰执行，不受锁定限制。"
       : "本次是只换文案的小改任务：整体配色、背景、纹理、装饰元素、光影氛围、右侧背板、字体节奏和画面气质必须与第一张参考图保持一致，不做风格重设计。"}
 - 禁止引入新的色系、新的装饰主题、新的材质质感或新的背景方向；只允许因替换主副标题${outfitStyle ? "和指定服饰" : ""}带来的最小必要调整（如文字长度不同导致的排版微调）。
@@ -831,14 +870,14 @@ ${styleSections}
 
 右侧元素要求：
 - 使用 ${role} 风格的 EZfamily IP 角色作为右侧主视觉参考。
-- 人物渲染方式：${characterRenderStyle}。
+- 人物渲染方式：${characterRenderStyle}${isCatRole ? "" : "。"}
 ${realisticRoleRequirement}
 ${robotRoleRequirement}
-- 本次人物变化方向：${isRobotRole ? "Robot 只能基于标准库图做姿势/朝向/手势变化，不执行服装变化" : characterVariation}。
+${isCatRole ? characterVariation : `- 本次人物变化方向：${isRobotRole ? "Robot 只能基于标准库图做姿势/朝向/手势变化，不执行服装变化" : characterVariation}。
 ${isRobotRole ? "- 本次角色是 Robot：忽略所有服饰/服装/穿搭字段，不要把服饰关键词应用到 Robot 身上。" : "- 如果用户指定了服饰关键词，人物服装必须作为最高优先级之一执行，并在结果中清晰可见；不要只换颜色，不要退回默认 T 恤/卫衣/随机休闲穿搭。"}
 ${isRobotRole ? "- 本次角色是 Robot：不要新增上衣、外套、裙装/裤装、帽子/头饰、布料纹样、徽章/胸牌或任何配饰。" : "- 指定服饰时，至少要在上衣、外套、裙装/裤装、帽子/头饰、布料纹样、徽章/胸牌或配饰中体现 3 个以上相关特征。"}
 - 如果指定职业制服或医生制服，必须让角色穿出对应职业感；允许出现制服、白大褂、工装外套、胸牌、整洁领口等服装特征，但不要把背景改成医院或医疗场景。
-- ${isRobotRole ? "Robot 只允许姿势、朝向、手势、小道具关系和局部光影变化；不允许服饰、配饰、机身形态、颜色、屏幕脸或身体结构变化。" : "可以对 IP 做服饰、配饰、手势、姿势、朝向、小道具和渲染方式变化，但必须保持 EZfamily 的核心脸型、眼镜/五官比例、亲和气质和品牌角色识别度。"}
+- ${isRobotRole ? "Robot 只允许姿势、朝向、手势、小道具关系和局部光影变化；不允许服饰、配饰、机身形态、颜色、屏幕脸或身体结构变化。" : "可以对 IP 做服饰、配饰、手势、姿势、朝向、小道具和渲染方式变化，但必须保持 EZfamily 的核心脸型、眼镜/五官比例、亲和气质和品牌角色识别度。"}`}
 - 人物变化必须在第一张参考图原人物占位内完成，不要变成全新的陌生角色。
 - 右侧只能有 1 个 IP 主角色，占右侧区域 60%-75% 高度，人物是唯一主焦点。
 - IP 角色必须替换到第一张参考图中原人物/IP 的位置，继承原人物的站位、朝向、尺寸范围和视觉重心；位置偏移不要超过原位置约 8%。
@@ -885,7 +924,7 @@ ${isRobotRole ? "- 本次角色是 Robot：不要新增上衣、外套、裙装/
 - 不要把右侧元素移动到新的构图位置。
 - 不要忽略用户指定的人物服饰关键词；如果用户指定制服、医生制服、传统服饰或职业装，禁止生成默认休闲服装。
 ${keepTemplateStyle
-    ? `- 本次是原版锁定模式：不要为了"新鲜感"或"审美差异"改变参考图的配色、背景、装饰、背板或渲染风格；除主副标题${outfitStyle ? "、指定的人物服饰/姿势" : ""}以外的任何主动风格变化都视为错误。`
+    ? `- 本次是原版锁定模式：不要为了"新鲜感"或"审美差异"改变参考图的配色、背景、装饰、背板或渲染风格；除主副标题${isCatRole ? "、明确要求调整的猫咪造型或表情" : outfitStyle ? "、指定的人物服饰/姿势" : ""}以外的任何主动风格变化都视为错误。`
     : `- 不要完全忽略用户指定的视觉风格关键词；如果用户指定 ins 小众治愈、炫酷、高级、可爱、极简、科技、赛博、渐变、复古、国潮、电商、节日等风格，需要做出可感知的审美差异，但不得破坏核心版式和品牌规则。
 - 如果用户指定扁平插画、蒙德里安、几何抽象、孟菲斯、手绘、像素等平面类风格，不要生成与画面不匹配的强 3D 人物；人物可以转译为 2D/flat/vector illustration，但必须保留 EZfamily 角色识别度。`}
 - 不要改变左文案右元素的固定版式。`;
@@ -895,7 +934,11 @@ export function chooseWaDataPosterIpRole(request = {}) {
   return chooseWaTemplateIpRole(request);
 }
 
-export function buildWaDataPosterPrompt({ headline = "", subline = "", outfitStyle = "", visualStyle = "" } = {}, role = "Girl") {
+export function buildWaDataPosterPrompt({
+  headline = "", subline = "", outfitStyle = "", visualStyle: requestedStyle = "", expression = "", pose = "", catDirection = "",
+} = {}, role = "Girl") {
+  const design = role === "Cat" ? catWaDesign({ headline, subline }) : null;
+  const visualStyle = requestedStyle || design?.style || "";
   const headlineCopy = normalizeWaEmphasisText(headline);
   const sublineCopy = normalizeWaEmphasisText(subline);
   const displayHeadline = headlineCopy.text || String(headline || "").trim();
@@ -909,17 +952,23 @@ export function buildWaDataPosterPrompt({ headline = "", subline = "", outfitSty
   const isRealisticRole = String(role || "").includes("真人版");
   const baseRole = String(role || "").replace("真人版", "") || role;
   const isRobotRole = String(baseRole || "").toLowerCase() === "robot";
+  const isCatRole = baseRole === "Cat";
   const keepTemplateStyle = isWaKeepTemplateStyle(visualStyle);
   const prop = keepTemplateStyle
     ? "沿用第一张参考图中已有的道具，不新增、不替换道具"
-    : chooseWaTemplateProp({ headline: displayHeadline, subline: displaySubline });
+    : design?.prop || chooseWaTemplateProp({ headline: displayHeadline, subline: displaySubline });
   const backgroundStyle = keepTemplateStyle
     ? "完全沿用第一张参考图上半部分的原背景配色、纹理、装饰与光影，不做任何新的风格变化"
     : chooseWaTemplateBackgroundStyle(visualStyle);
-  const characterVariation = keepTemplateStyle && !outfitStyle
+  const characterVariation = isCatRole
+    ? buildWaCatDirection({
+      design, text: `${outfitStyle} ${catDirection}`,
+      outfit: outfitStyle, expression, pose, direction: catDirection, keepOriginal: keepTemplateStyle,
+    })
+    : keepTemplateStyle && !outfitStyle
     ? "沿用第一张参考图人物的站位、姿势、朝向和服装，最多允许极轻微的表情/手势微调"
     : chooseWaTemplateCharacterVariation(outfitStyle);
-  const characterRenderStyle = isRealisticRole
+  const characterRenderStyle = isCatRole ? CAT_IDENTITY : isRealisticRole
     ? `真人版商业视觉质感：参考图是 EasyFamily ${baseRole} 的真人版身份素材，必须保留 ${baseRole} 的核心脸型、发型轮廓、五官比例、眼镜、年轻亲和气质和品牌角色识别度；整体呈现为真实人物摄影/半写实商业广告质感，不要退回 3D 卡通、公仔、玩偶，也不要变成陌生真人模特`
     : isRobotRole
       ? "强身份复制 EasyFamily Robot 标准形态：Robot 只能使用库里的 Robot标准形态作为唯一外形来源，必须保持原始头身轮廓、屏幕脸比例、机身形状、标准绿色主体机身、黑色屏幕脸、银白机械臂/脚部和原始机械臂结构；最多只允许改变姿势、朝向、手势和与道具的关系，不允许更换服饰、增加配饰、改变颜色、改变脸部表情结构或重新设计身体"
@@ -953,7 +1002,7 @@ export function buildWaDataPosterPrompt({ headline = "", subline = "", outfitSty
 
 第二条 — Logo+OJK 合规标识必须原位照搬（顶部 12% 为硬锁定区域）：
 - 画面顶部约 12% 高度的区域是硬锁定区（mask 约束），AI 不得在此区域生成任何新内容。
-- 第一张参考图左上角已有完整的 Logo+OJK 合规标识组合（最后一张参考图是独立的 Logo+OJK 资产，以它为准）。
+- 第一张参考图左上角已有完整的 Logo+OJK 合规标识组合（第三张参考图是独立的 Logo+OJK 资产，以它为准）。
 - 把这个 Logo+OJK 组合视为另一个"已锁定图层"，原位复制到新图左上角，位置、尺寸、样式、颜色全部不变。
 - 最终画面只允许出现这一个 Logo+OJK 合规标识，不允许在任何其它位置生成重复的品牌标识。
 - 禁止在 Logo+OJK 旁边生成竖线、分隔线、占位线、额外文字或任何装饰符号。
@@ -968,7 +1017,7 @@ export function buildWaDataPosterPrompt({ headline = "", subline = "", outfitSty
 - 生成结果应该像普通 WA 海报延展成"上半部分营销海报 + 下半部分固定数据框"的 1:1 数据版海报。
 
 上半部分版式要求：
-- 上半部分沿用普通 WA 海报的创作逻辑：清晰主标题/副标题、Easycash 金融营销氛围、EZfamily IP 人物或 Robot、少量金融道具、干净背景。
+- 上半部分沿用普通 WA 海报的创作逻辑：清晰主标题/副标题、Easycash 金融营销氛围、EZfamily ${role}、少量金融道具、干净背景。
 - 主标题、副标题和人物/IP 都必须位于黑色数据板块以上，不得侵入数据板块。
 - 人物/IP 可以位于上半部分右侧或模板原人物区域，但角色底部不得低于 40% 高度线，不允许把角色身体延伸到黑色数据表区域上方形成挤压。
 - 主标题和副标题需要在 40% 高度线以上排完；如果文字较大，应压缩字号或行距，不要为了放大标题而抬高或下移黑色数据表。
@@ -1006,14 +1055,14 @@ ${keepTemplateStyle
 
 右侧人物/IP要求：
 - 使用 ${role} 风格的 EZfamily IP 角色作为上半部分主视觉参考。
-- 人物渲染方式：${characterRenderStyle}。
+- 人物渲染方式：${characterRenderStyle}${isCatRole ? "" : "。"}
 ${realisticRoleRequirement}
 ${robotRoleRequirement}
-- 【面部是绝对锁定项】人物的脸型轮廓、五官比例、眼睛形状、眼镜款式（如有）、鼻型、嘴型、发色、发型轮廓、肤色、年龄感和整体亲和气质必须与参考图完全一致，不允许任何改变。面部是身份识别的核心，宁可其它部分妥协也不能让脸型/五官偏离参考图。
+${isCatRole ? characterVariation : `- 【面部是绝对锁定项】人物的脸型轮廓、五官比例、眼睛形状、眼镜款式（如有）、鼻型、嘴型、发色、发型轮廓、肤色、年龄感和整体亲和气质必须与参考图完全一致，不允许任何改变。面部是身份识别的核心，宁可其它部分妥协也不能让脸型/五官偏离参考图。
 - 【服装可以自由变化】服装、颜色、配饰、姿势、朝向、手势、道具可以根据文案风格灵活调整，这些变化不影响角色身份。
 - 本次人物变化方向：${isRobotRole ? "Robot 只能基于标准库图做姿势/朝向/手势变化，不执行服装变化" : characterVariation}。
 ${isRobotRole ? "- 本次角色是 Robot：忽略所有服饰/服装/穿搭字段，不要把服饰关键词应用到 Robot 身上。" : ""}
-- 人物/IP 必须保留 EZfamily 的核心脸型、眼镜/五官比例、亲和气质和品牌角色识别度。
+- 人物/IP 必须保留 EZfamily 的核心脸型、眼镜/五官比例、亲和气质和品牌角色识别度。`}
 - 人物/IP 不能遮挡主标题、副标题，不能压到底部黑色数据板块。
 - 核心金融道具只能选择 1 个：${prop}，放在上半部分人物手部附近或原装饰点位。
 - 普通品牌口号类文案默认不要让人物拿手机；只有文案明确提到 app、手机、下载、到账、额度、limit 时才允许出现手机。
@@ -1022,11 +1071,11 @@ ${isRobotRole ? `- Robot 是 EasyFamily 的固定 IP 角色，不是通用机器
 
 参考图说明（按顺序）：
 - 第一张参考图：完整的 WA数据图模板，包含上半部分营销区域 + 下半部分黑色数据卡片 + 左上角 Logo+OJK。
-- 中间若干张参考图：EZfamily IP 人物素材，用于理解角色外形、脸型和风格。
-- 最后一张参考图：独立的 Logo+OJK 合规标识资产，左上角品牌标识必须严格参照此图的样式、字体、颜色和排列。
+- 第二张和第四张参考图：同一份 EZfamily IP 素材，用于保持角色身份一致。
+- 第三张参考图：独立的 Logo+OJK 合规标识资产，左上角品牌标识必须严格参照此图的样式、字体、颜色和排列。
 
 品牌规则：
-- Logo + OJK 合规标识的样式以最后一张参考图（独立资产）为准，位置以第一张参考图的左上角为准；两者共同决定最终 Logo+OJK 的外观和定位。
+- Logo + OJK 合规标识的样式以第三张参考图（独立资产）为准，位置以第一张参考图的左上角为准；两者共同决定最终 Logo+OJK 的外观和定位。
 - 不要生成第二套 Logo + OJK，不要在品牌区旁边生成竖线或占位符。
 - 单独 smile logo 只允许白色、黑色、品牌绿色；底板或图标底色只能是纯白色或 #3FCA58。
 - 如果出现 "EASYCASH / Easycash" 文字，必须清晰、完整、可读，不要模糊、错拼、变形。
@@ -1040,7 +1089,7 @@ ${isRobotRole ? `- Robot 是 EasyFamily 的固定 IP 角色，不是通用机器
 - 底部留白、左侧留白、右侧留白三者必须等宽；如果生成结果中黑色数据表底部没有明显留白，就属于错误，需要重新生成。
 - 禁止让上方主视觉区超过 40% 高度；如果生成结果中黑色数据表顶部明显低于参考图，就属于错误。
 - 禁止截断、遮挡或让黑色数据板块的任何内容溢出图像底部边界；所有数据行必须在 1:1 画面内完整可见。
-- 禁止生成重复的左上角 Logo + OJK；只保留第一张参考图原本的 Logo + OJK 合规标识（样式参照最后一张参考图）。
+- 禁止生成重复的左上角 Logo + OJK；只保留第一张参考图原本的 Logo + OJK 合规标识（样式参照第三张参考图）。
 - 禁止在左上角品牌区或 Logo+OJK 右侧生成任何竖线、黑线、分隔线、边框线或占位符。
 - 禁止改写、重绘、翻译、模糊或覆盖黑色数据板块里的数据、文字、图标和结构。
 - 禁止把普通 WA 横版 2:1 规则套到整张图；本次必须是 1:1 WA数据图。

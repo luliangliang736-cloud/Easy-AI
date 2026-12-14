@@ -1,6 +1,7 @@
 import { readdir, readFile } from "fs/promises";
 import path from "path";
 import { NextResponse } from "next/server";
+import { catReferenceCandidates } from "@/lib/ezFamilyRoles";
 
 export const runtime = "nodejs";
 
@@ -10,6 +11,7 @@ const ROLE_DIRS = {
   "boy真人版": "Boy真人版",
   girl: "Girl",
   robot: "Robot",
+  cat: "Cat",
 };
 const IMAGE_TYPES = {
   ".jpg": "image/jpeg",
@@ -75,10 +77,13 @@ export async function GET(request) {
     }
 
     const preferredKeyword = PREFERRED_ROLE_IMAGES[role];
-    const candidateImages = preferredKeyword
-      ? images.filter((name) => name.includes(preferredKeyword))
-      : images;
-    const pickPool = candidateImages.length > 0 ? candidateImages : images;
+    const preferred = preferredKeyword && images.filter((name) => name.includes(preferredKeyword));
+    const pickPool = role === "cat"
+      ? catReferenceCandidates(images)
+      : preferred?.length ? preferred : images;
+    if (!pickPool.length) {
+      return NextResponse.json({ error: "No regular Cat reference found" }, { status: 404 });
+    }
     const filename = pickPool[Math.floor(Math.random() * pickPool.length)];
     const image = await readFile(path.resolve(assetDir, filename));
 

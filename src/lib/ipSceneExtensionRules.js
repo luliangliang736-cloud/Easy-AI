@@ -1,3 +1,6 @@
+import { CAT_IDENTITY, detectEzFamilyTrigger } from "./ezFamilyRoles.js";
+import { buildCatVariation } from "./catCreativeRules.js";
+
 export const ENABLE_IP_SCENE_EXTENSION = true;
 
 const OFFICE_REALISTIC_SCENE_URLS = [
@@ -71,20 +74,6 @@ function pickRandom(items = []) {
   return items[Math.floor(Math.random() * items.length)] || "";
 }
 
-function detectRole(promptText = "") {
-  const text = String(promptText || "");
-  const match = text.match(/(^|[^a-z0-9])(girl|boy|robot)(?=$|[^a-z0-9])/i);
-  if (!match) return "";
-  const role = match[2].toLowerCase();
-  if (role === "boy" && text.includes("真人版")) return "Boy真人版";
-  return role.charAt(0).toUpperCase() + role.slice(1);
-}
-
-function hasIpFamilyIntent(promptText = "") {
-  const compact = String(promptText || "").toLowerCase().replace(/\s+/g, "");
-  return /(family|easyfamily|ip|家族|角色|人物|机器人|girl|boy|robot)/i.test(compact);
-}
-
 function hasOfficeSceneIntent(promptText = "") {
   const compact = String(promptText || "").toLowerCase().replace(/\s+/g, "");
   return /(场景|办公|办公室|工位|工作空间|工作场景|会议室|会议|协作|一起办公|电脑办公|实景办公|office|workspace|workplace|meeting|collaboration)/i.test(compact);
@@ -132,13 +121,13 @@ export function detectIpSceneExtension(promptText, { hasUserReferenceImages = fa
   if (hasUserReferenceImages || isWaTemplate) return null;
   if (hasIpSingleEditIntent(promptText)) return null;
 
-  const role = detectRole(promptText);
-  if (!role) return null;
-  if (!hasIpFamilyIntent(promptText) || !hasOfficeSceneIntent(promptText)) return null;
+  const role = detectEzFamilyTrigger(promptText);
+  if (!role || !hasOfficeSceneIntent(promptText)) return null;
   const scenePreset = detectScenePreset(promptText);
 
   return {
     role,
+    ...(role === "Cat" ? { direction: promptText } : {}),
     sceneType: scenePreset.sceneType,
     sceneStyleLabel: scenePreset.sceneStyleLabel,
     sceneImageUrl: scenePreset.sceneImageUrl,
@@ -156,7 +145,7 @@ export function buildIpSceneExtensionPrompt(sceneRequest = {}) {
   const target = baseRole === "Robot"
     ? "将场景中的非人物主体、小动物、玩具、公仔、装饰角色、辅助机器人或合适的主角位置自然替换为参考图中的 EasyFamily Robot，不要生成通用圆头机器人或其它机器人形象。"
     : `将场景中的主要人物、办公人员、员工或主角自然替换为 EasyFamily ${role}。`;
-  const roleIdentity = baseRole === "Robot"
+  const roleIdentity = baseRole === "Cat" ? CAT_IDENTITY : baseRole === "Robot"
     ? "Robot 必须严格参考 EasyFamily Robot 的原始外形、头身比例、脸部屏幕/五官表达、机身轮廓、耳机/侧边结构、手脚比例、材质和亲和气质；不要变成普通机器人、圆头机器人、白色家用机器人、科幻机器人或其它品牌机器人。"
     : isRealisticRole
       ? `${role} 必须严格参考 EasyFamily ${baseRole} 真人版素材的真实人物特征、发型轮廓、五官比例、眼镜、年轻亲和气质和品牌角色识别度；可以呈现真实人物摄影/半写实商业视觉质感，但不要变成陌生真人模特，也不要退回 3D 卡通、公仔或玩偶。`
@@ -166,11 +155,14 @@ export function buildIpSceneExtensionPrompt(sceneRequest = {}) {
 - 真人版 ${baseRole} 的正视图是身份锚点：优先保留其脸型、发型轮廓、眼镜、眉眼比例、鼻口关系、年龄气质和亲和表情；服装、姿势和场景可以变化，但不能换成参考场景里的陌生人物脸。
 - 真人版的侧视图、背视图和三视图只用于校准头部轮廓、发型体积、侧脸结构、背面发型和整体比例一致性；它们不是构图参考，不要生成三视图排版、角色设定图或多角度展示板。`
     : "";
-  const groupRequirement = isRealisticRole
+  const groupRequirement = baseRole === "Cat"
+    ? `- 以第二张图的 Cat 为造型参考，自然融入办公场景。除非用户明确要求合照或协作，不添加其他角色。用户要求为「${sceneRequest.direction || "Cat 办公"}」。
+- ${buildCatVariation({ text: sceneRequest.direction || "Cat 办公" })}`
+    : isRealisticRole
     ? `- 真人版场景默认只生成 1 个 ${role} 主体；即使第一张办公场景参考图中有多人，也不要自动生成多人团队、家族组合、Robot 或其它 EasyFamily 成员，除非用户明确要求多人/团队合照。
 - 如果参考办公场景里原本有多人，只保留一个主角位置用于 ${role}，其它人物可以弱化为背景虚化、背影、局部同事或直接移除，不能生成多个相似的 ${role}。`
     : `- 如果第一张办公场景参考图中明显有多个人物、多人会议、多人协作或群体互动，不要只生成单个 IP；应以 EasyFamily 家族化组合出现。
-- 多人场景中，EasyFamily ${role} 是主角，同时可以自然加入 Girl、Boy、Robot 中的其他成员作为同事、协作者或 AI 助手，形成家族成员共同办公的画面。
+- 多人场景中，EasyFamily ${role} 是主角，同时可以自然加入 Girl、Boy、Robot、Cat 中的其他成员作为同事、协作者或 AI 助手，形成家族成员共同办公的画面。
 - 家族化组合需要保持每个成员的角色识别度、比例关系、互动关系和空间站位，不要让多人角色互相遮挡或变成陌生人物。`;
 
   return `请基于第一张内置${sceneStyleLabel}参考图，生成一张 EasyFamily IP 场景化视觉图。参考图只作为办公场景方向和氛围参考，不要 1:1 复刻。
@@ -214,7 +206,7 @@ export function buildIpSceneExtensionPrompt(sceneRequest = {}) {
 - ${target}
 - 角色身份一致性是最高优先级之一：${roleIdentity}
 ${realisticRoleRequirement}
-- 可以根据办公场景调整服装、姿势、角度和光影，但脸型、发型、五官比例、机器人结构和核心识别点必须来自 EasyFamily IP 参考图。
+- 可以根据办公场景调整服装、姿势、角度和光影，但角色外形、身体结构和核心识别点必须来自 EasyFamily IP 参考图。
 ${groupRequirement}
 - 替换后的 IP 必须自然融入原办公场景，比例、角度、姿态、脚底接触、遮挡关系、光影方向和阴影都要匹配。
 - 看起来像 EasyFamily ${role} 本来就在这个办公室里，而不是后期贴图。
@@ -227,7 +219,7 @@ ${groupRequirement}
 - 不要加入 WA 模板、Logo+OJK 合规锁定区、主副标题或大面积营销文案。
 - 不要在电脑、平板或大屏上强制生成 EZlogo；没有 logo 也可以。若出现 logo，只能使用参考 EZlogo。
 - 不要在屏幕、电脑背面、杯子、便利贴或墙面上生成普通笑脸、抽象笑脸或错误 logo；只有能准确参考 logo 图形时才允许出现。
-- 不要复制场景参考图里真人的人脸、发型或机器人造型；人物/Robot 的身份必须来自 EasyFamily IP 参考图。
+- 不要复制场景参考图里真人的人脸、发型或机器人造型，角色身份必须来自 EasyFamily IP 参考图。
 - 不要把 Robot 生成为通用办公机器人、宠物机器人、圆形屏幕机器人或陌生科技产品。
 - 不要让角色漂浮、比例失真、光影不一致或像贴纸。
 - 不要把 EasyFamily 角色变成陌生 IP。`;
